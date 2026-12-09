@@ -142,6 +142,16 @@ _alarm_lock = threading.Lock()
 _alarm_ringing = threading.Event()
 _last_ringing_label = "Alarm"
 
+# One persistent Selenium-controlled Chrome session for all web commands.
+# This uses a separate profile folder so it does not interfere with your
+# everyday Chrome profile or an already-running Chrome window.
+_browser_driver = None
+_browser_lock = threading.RLock()
+BROWSER_PROFILE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "novadesk_browser_profile",
+)
+
 
 # ==============================================================================
 # KNOWN APPS, WEBSITES & SELECTORS
@@ -433,13 +443,124 @@ def set_status(status_text):
         _ui_app.post_status(status_text)
 
 
-def open_url(url):
-    """Routes web URLs to the web frontend so the same tab is reused."""
-    if _ui_app and hasattr(_ui_app, "open_url") and url.startswith(("http://", "https://")):
-        _ui_app.open_url(url)
-    else:
-        webbrowser.open(url, new=0)
+_last_tab_keyword = None
 
+
+def _extract_tab_keyword(url):
+    parsed = urlparse(url)
+    if parsed.query:
+        for part in parsed.query.split("&"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k in ("q", "search_query", "search", "k"):
+                    val = unquote(v.replace("+", " ")).strip()
+                    if len(val) >= 2:
+                        return val
+    host = parsed.netloc.lower().replace("www.", "")
+    if host:
+        parts = host.split(".")
+        if parts[0] not in ("mail", "web", "app", "en"):
+            return parts[0]
+        if len(parts) >= 2:
+            return parts[1]
+    return ""
+
+
+def _close_previous_browser_tab(keyword):
+    if not keyword or platform.system() != "Windows":
+        return
+    safe_kw = keyword.replace("'", "''").strip()
+    if len(safe_kw) < 2:
+        return
+
+    ps_script = f"""
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+$kw = '{safe_kw}'.ToLower()
+$wshell = New-Object -ComObject WScript.Shell
+$procs = Get-Process -Name msedge, chrome -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne 0 }}
+foreach ($p in $procs) {{
+    try {{
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+        $itemCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+        $tabs = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $itemCond)
+        foreach ($t in $tabs) {{
+            $name = $t.Current.Name
+            if ($name -and ($name -notlike '*NovaDesk*') -and ($name.ToLower().Contains($kw))) {{
+                $null = $wshell.AppActivate($p.Id)
+                Start-Sleep -Milliseconds 80
+                $sel = $t.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+                $sel.Select()
+                Start-Sleep -Milliseconds 120
+                [System.Windows.Forms.SendKeys]::SendWait('^w')
+                Start-Sleep -Milliseconds 120
+                exit 0
+            }}
+        }}
+    }} catch {{}}
+}}
+"""
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            timeout=4,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except Exception:
+        pass
+
+
+def get_browser_driver():
+    """Return the one shared Chrome driver, creating it only when needed."""
+    global _browser_driver
+
+    if not SELENIUM_AVAILABLE:
+        return None
+
+    with _browser_lock:
+        # Reuse the current Chrome session if it is still alive.
+        if _browser_driver is not None:
+            try:
+                _ = _browser_driver.current_url
+                return _browser_driver
+            except Exception:
+                _browser_driver = None
+
+        try:
+            os.makedirs(BROWSER_PROFILE_DIR, exist_ok=True)
+            options = ChromeOptions()
+            options.add_argument("--start-maximized")
+            options.add_argument("--log-level=3")
+            options.add_argument(f"--user-data-dir={BROWSER_PROFILE_DIR}")
+            options.add_experimental_option(
+                "excludeSwitches", ["enable-logging"]
+            )
+            _browser_driver = webdriver.Chrome(options=options)
+            return _browser_driver
+        except Exception as e:
+            _browser_driver = None
+            respond(f"Could not start the persistent Chrome session: {e}")
+            return None
+
+
+def open_url(url):
+    """Open a URL in the same persistent Chrome tab whenever Selenium is available."""
+    if not url.startswith(("http://", "https://")):
+        webbrowser.open(url, new=0)
+        return
+
+    driver = get_browser_driver()
+    if driver is not None:
+        try:
+            with _browser_lock:
+                driver.get(url)  # Navigates the current tab; it does not create a new tab.
+            return
+        except Exception as e:
+            respond(f"Chrome navigation failed: {e}")
+
+    # Fallback only. Without Selenium, the browser may choose its own tab behavior.
+    webbrowser.open(url, new=0)
 
 # ==============================================================================
 # WHATSAPP CHAT AUTOMATION
@@ -1862,7 +1983,7 @@ def read_clipboard():
 
 def clean_site_name(name):
     cleaned = re.sub(r"\b(the|my|official|website|web site|webpage|web page|site|page)\b", "", name.lower())
-    return re.sub(r"\s+", " ", cleaned).strip()
+    return re.sub(r"\s+", " ", cleaned).strip(" ,;?.!")
 
 
 def is_known_desktop_app(name):
@@ -1976,51 +2097,44 @@ def _open_search_bar_if_collapsed(driver):
 
 
 def search_inside_website(site_url, topics):
-    if not SELENIUM_AVAILABLE:
-        respond("Install selenium (`pip install selenium`) to search directly inside websites.")
+    """Search a website using the same persistent Chrome tab and driver."""
+    driver = get_browser_driver()
+    if driver is None:
+        respond("Persistent browser automation needs Selenium. Opening the website instead.")
         open_url(site_url)
         return
 
-    try:
-        options = ChromeOptions()
-        options.add_experimental_option("detach", True)
-        options.add_experimental_option("excludeSwitches", ["enable-logging"])
-        options.add_argument("--start-maximized")
-        options.add_argument("--log-level=3")
+    with _browser_lock:
+        try:
+            for topic in topics:
+                # Keep the same tab and same driver for every search topic.
+                driver.get(site_url)
+                time.sleep(2.0)
 
-        driver = webdriver.Chrome(options=options)
-        _active_drivers.append(driver)
+                search_box = _wait_for_search_box(driver, timeout=3.0)
+                if not search_box:
+                    search_box = _open_search_bar_if_collapsed(driver)
 
-        for idx, topic in enumerate(topics):
-            if idx > 0:
-                driver.switch_to.new_window("tab")
+                if search_box:
+                    try:
+                        search_box.click()
+                    except Exception:
+                        driver.execute_script("arguments[0].click();", search_box)
 
-            driver.get(site_url)
-            time.sleep(2.0)
-
-            search_box = _wait_for_search_box(driver, timeout=2.0)
-            if not search_box:
-                search_box = _open_search_bar_if_collapsed(driver)
-
-            if search_box:
-                try:
-                    search_box.click()
-                except Exception:
-                    driver.execute_script("arguments[0].click();", search_box)
-                time.sleep(0.3)
-                try:
-                    search_box.clear()
-                except Exception:
-                    pass
-                search_box.send_keys(topic)
-                time.sleep(0.8)
-                search_box.send_keys(Keys.RETURN)
-                time.sleep(1.0)
-            else:
-                respond(f"Opened {site_url}, but could not locate its search bar automatically for '{topic}'.")
-    except Exception as e:
-        respond(f"Browser automation error: {e}")
-        open_url(site_url)
+                    time.sleep(0.2)
+                    try:
+                        search_box.clear()
+                    except Exception:
+                        pass
+                    search_box.send_keys(topic)
+                    search_box.send_keys(Keys.RETURN)
+                    time.sleep(1.0)
+                else:
+                    respond(
+                        f"Opened {site_url}, but could not locate its search box for '{topic}'."
+                    )
+        except Exception as e:
+            respond(f"Browser automation error: {e}")
 
 
 # ==============================================================================
@@ -2033,11 +2147,12 @@ def split_commands(query):
     if parse_whatsapp_chat_command(query)[0]:
         return [query.strip()]
 
-    query = re.sub(r"\b(please|kindly)\b", "", query).strip()
-    query = re.sub(r"^(?:i want to|i wanted to|can you|could you)\s+", "", query).strip()
+    query = re.sub(r"\b(please|kindly)\b", "", query, flags=re.I).strip()
+    query = re.sub(r"^(?:i want to|i wanted to|can you|could you)\s+", "", query, flags=re.I).strip()
     raw_parts = re.split(
         r"\s*(?:,|;|\band then\b|\bthen\b|\band also\b|\balso\b|\band\b)\s*",
         query,
+        flags=re.I,
     )
     raw_parts = [p.strip() for p in raw_parts if p.strip()]
     if len(raw_parts) <= 1:
@@ -2046,22 +2161,25 @@ def split_commands(query):
     merged = [raw_parts[0]]
     for part in raw_parts[1:]:
         prev = merged[-1]
-        starts_new_task = any(part.startswith(s) for s in NEW_TASK_STARTERS)
+        part_low = part.lower()
+        prev_low = prev.lower()
+        starts_new_task = any(part_low.startswith(s) for s in NEW_TASK_STARTERS)
 
-        prev_open_match = re.match(r"^(?:open|go to|visit|launch|start)\s+(.+)$", prev)
-        is_followup_ask = bool(re.match(r"^(?:(?:inside\s+it|in\s+it|there)\s+)?(?:ask|search|find|look up|play)\b", part))
+        prev_open_match = re.match(r"^(?:open|go to|visit|launch|start)\s+(.+)$", prev_low)
+        is_followup_ask = bool(re.match(r"^(?:(?:inside\s+it|in\s+it|there)\s+)?(?:ask|search|find|look up|play)\b", part_low))
 
         if prev_open_match and is_followup_ask:
             target_part = prev_open_match.group(1).strip()
+            is_browser = target_part in ("chrome", "google chrome", "edge", "microsoft edge", "firefox", "brave", "browser")
             is_local_only = (
                 target_part.startswith(("folder ", "pdf ", "csv ", "file "))
-                or is_known_desktop_app(target_part)
+                or (is_known_desktop_app(target_part) and not is_browser)
             )
-            if not is_local_only and not re.search(r"\b(ask|search|find|play)\b", prev):
+            if not is_local_only and not re.search(r"\b(ask|search|find|play)\b", prev_low):
                 merged[-1] = f"{prev} and {part}"
                 continue
 
-        prev_has_search = bool(re.search(r"\b(ask|search|find|look up)\b", prev))
+        prev_has_search = bool(re.search(r"\b(ask|search|find|look up)\b", prev_low))
         if prev_has_search and not starts_new_task:
             merged[-1] = f"{prev}, {part}"
             continue
@@ -2074,7 +2192,7 @@ def split_commands(query):
 
 
 def split_search_topics(question_text):
-    chunks = re.split(r"\s*(?:,|;|\band also\b|\bthen\b|\band\b)\s*", question_text.strip())
+    chunks = re.split(r"\s*(?:,|;|\band also\b|\bthen\b|\band\b)\s*", question_text.strip(), flags=re.I)
     topics = []
     for chunk in chunks:
         chunk = chunk.strip(" ,;?.")
@@ -2083,9 +2201,10 @@ def split_search_topics(question_text):
         sub_parts = re.split(
             r"\s+(?=(?:what\s+is|what\s+are|how\s+to|how\s+does|who\s+is|why\s+is|explain|define)\b)",
             chunk,
+            flags=re.I,
         )
         for sub in sub_parts:
-            sub = re.sub(r"^(?:search|ask|find|look up)(?:\s+(?:for|about|that))?\s+", "", sub).strip(" ,;?.")
+            sub = re.sub(r"^(?:search|ask|find|look up)(?:\s+(?:for|about|that))?\s+", "", sub, flags=re.I).strip(" ,;?.")
             if len(sub) >= 2:
                 topics.append(sub)
     return topics if topics else [question_text.strip()]
@@ -2093,18 +2212,37 @@ def split_search_topics(question_text):
 
 def parse_ask_command(query):
     patterns = [
-        r"^(?:open|go to|visit)\s+(.+?)\s+(?:and\s+)?(?:inside\s+it\s+|in\s+it\s+|there\s+)?(?:ask|search|find|look up|play)(?:\s+(?:inside\s+it|in\s+it|for|about|that|me|him|her|it|on\s+it))*\s+(.+)$",
-        r"^(?:ask|search)\s+(google gemini|gemini|chat\s?gpt|google|youtube|wikipedia|github|geeks\s?for\s?geeks|geeksforgeeks|gfg|stack\s?overflow|w3schools)(?:\s+(?:for|about|to|that))?\s+(.+)$",
-        r"^(?:ask|search|find|look up)(?:\s+for)?\s+(.+)\s+(?:in|on)\s+(.+)$",
+        # "open chrome and search for microsoft azure"
+        (
+            r"^(?:open|go to|visit)\s+(.+?)\s+(?:and\s+)?(?:inside\s+it\s+|in\s+it\s+|there\s+)?(?:ask|search|find|look up|play)(?:\s+(?:inside\s+it|in\s+it|for|about|that|me|him|her|it|on\s+it))*\s+(.+)$",
+            1, 2,
+        ),
+        # "in chrome search microsoft azure" / "on youtube search python"
+        (
+            r"^(?:in|on|using|from)\s+(?:my\s+)?(.+?)\s+(?:ask|search|find|look up|play)(?:\s+(?:for|about|that|me|up))*\s+(.+)$",
+            1, 2,
+        ),
+        # "search chrome for microsoft azure" / "ask chatgpt what is ai"
+        (
+            r"^(?:ask|search)\s+(google chrome|chrome|microsoft edge|edge|firefox|brave|browser|google gemini|gemini|chat\s?gpt|google|youtube|wikipedia|github|geeks\s?for\s?geeks|geeksforgeeks|gfg|stack\s?overflow|w3schools)(?:\s+(?:for|about|to|that))?\s+(.+)$",
+            1, 2,
+        ),
+        # "chrome search microsoft azure" / "youtube play lofi"
+        (
+            r"^(google chrome|chrome|microsoft edge|edge|firefox|brave|browser|google gemini|gemini|chat\s?gpt|google|youtube|wikipedia|github|geeks\s?for\s?geeks|geeksforgeeks|gfg|stack\s?overflow|w3schools)\s+(?:ask|search|find|look up|play)(?:\s+(?:for|about|to|that))?\s+(.+)$",
+            1, 2,
+        ),
+        # "search microsoft azure in chrome"
+        (
+            r"^(?:ask|search|find|look up)(?:\s+for)?\s+(.+)\s+(?:in|on)\s+(?:my\s+)?(.+)$",
+            2, 1,
+        ),
     ]
-    for idx, pattern in enumerate(patterns):
+    for pattern, site_grp, topic_grp in patterns:
         match = re.match(pattern, query.strip())
         if match:
-            if idx == 2:
-                return match.group(2).strip(), match.group(1).strip()
-            return match.group(1).strip(), match.group(2).strip()
+            return match.group(site_grp).strip(), match.group(topic_grp).strip()
     return None, None
-
 
 def _paste_in_gemini(question, copied):
     time.sleep(5)
@@ -2120,6 +2258,10 @@ def _paste_in_gemini(question, copied):
 def handle_ask_command(platform_raw, question):
     cleaned_platform = clean_site_name(platform_raw)
     slug = re.sub(r"[^a-z0-9]", "", cleaned_platform)
+
+    if slug in ("chrome", "googlechrome", "edge", "microsoftedge", "firefox", "brave", "browser"):
+        slug = "google"
+        cleaned_platform = "Google"
 
     if slug == "whatsapp":
         handle_whatsapp_chat_command(question)
@@ -2179,6 +2321,15 @@ def find_windows_start_menu_app(app_name):
 def open_application(app_name):
     app_name = app_name.strip().lower()
     system = platform.system()
+
+    # Route Chrome through our persistent Selenium session. Do not launch a
+    # separate Chrome process for every voice command.
+    if app_name in ("chrome", "google chrome", "browser"):
+        driver = get_browser_driver()
+        if driver is not None:
+            respond("Chrome is ready. I will reuse this same tab for web commands.")
+            return True
+        # If Selenium is unavailable, fall through to the normal app launcher.
 
     if system == "Windows":
         if app_name == "whatsapp" and is_whatsapp_desktop_installed():
@@ -2462,23 +2613,13 @@ def run_query(query):
 
     set_status("Working...")
     try:
-        if len(commands) == 1:
-            return execute_single_command(commands[0])
-
-        threads = []
-        exit_requested = False
+        # Execute combined voice commands in order. This matters for sequences
+        # such as "open Chrome and search ChatGPT" because the browser must be
+        # ready before the search navigates it.
         for sub_cmd in commands:
-            if sub_cmd.strip().lower() in ("exit", "bye", "stop", "quit"):
-                exit_requested = True
-                continue
-            t = threading.Thread(target=execute_single_command, args=(sub_cmd,))
-            t.start()
-            threads.append(t)
-        for t in threads:
-            t.join()
-        if exit_requested:
-            respond("Goodbye! Have a productive day.")
-            return "EXIT"
+            result = execute_single_command(sub_cmd)
+            if result == "EXIT":
+                return "EXIT"
     finally:
         set_status("Ready")
     return None

@@ -17,14 +17,6 @@ async function sendCommand() {
     const data = await response.json();
     chatBox.innerHTML += `<p class="bot-msg"><strong>NovaDesk:</strong> ${data.reply}</p>`;
     chatBox.scrollTop = chatBox.scrollHeight;
-
-    if (data.url) {
-        const tab = window.open(data.url, "novadesk_tab");
-        if (!tab) {
-            chatBox.innerHTML += `<p class="bot-msg">Pop-up blocked - <a href="${data.url}" target="novadesk_tab" style="color:#38bdf8;">click here</a> and allow pop-ups for 127.0.0.1:5000.</p>`;
-            chatBox.scrollTop = chatBox.scrollHeight;
-        }
-    }
 }
 
 document.getElementById("user-input").addEventListener("keypress", function (event) {
